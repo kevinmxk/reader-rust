@@ -227,6 +227,9 @@ export interface AiBookConfig {
   imageSize: string
   imageUseFullUrl: boolean
   useBackendProxy: boolean
+  updateRetryIntervalSeconds: number
+  updateMaxAttempts: number
+  updateMaxChapters: number
 }
 
 export interface AiModelEndpointConfig {
@@ -328,4 +331,29 @@ export interface AiBookModelUpdate {
   memory: AiBookMemory
   shouldRegenerateMap: boolean
   mapPrompt?: string
+}
+
+export type AiBookChapterUpdateStatus = 'success' | 'skipped' | 'failed'
+
+export interface AiBookChapterLedgerRecord {
+  chapterIndex: number
+  chapterTitle: string
+  status: AiBookChapterUpdateStatus
+  attempts: number
+  updatedAt: number
+  lastError?: string
+  lastErrorAt?: number
+}
+
+export interface AiBookUpdateLedger {
+  version: 1
+  bookUrl: string
+  bookName?: string
+  updatedAt: number
+  chapters: Record<string, AiBookChapterLedgerRecord>
+}
+
+export interface AiBookUpdateLedgerDocument {
+  version: 1
+  books: Record<string, AiBookUpdateLedger>
 }

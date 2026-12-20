@@ -21,6 +21,9 @@ const readyConfig: AiBookConfig = {
   imageSize: '1024x1024',
   imageUseFullUrl: false,
   useBackendProxy: false,
+  updateRetryIntervalSeconds: 5,
+  updateMaxAttempts: 0,
+  updateMaxChapters: 200,
 }
 
 describe('aiBookGeneration', () => {

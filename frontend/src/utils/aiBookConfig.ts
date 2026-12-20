@@ -12,6 +12,9 @@ export const DEFAULT_AI_BOOK_CONFIG: AiBookConfig = {
   imageSize: '1024x1024',
   imageUseFullUrl: false,
   useBackendProxy: false,
+  updateRetryIntervalSeconds: 5,
+  updateMaxAttempts: 0,
+  updateMaxChapters: 200,
 }
 
 const AI_BOOK_CONFIG_PREFIX = 'reader-ai-book-config:'
@@ -53,6 +56,24 @@ export function getAiBookConfig(username?: string | null): AiBookConfig {
       imageSize: (parsed.imageSize || DEFAULT_AI_BOOK_CONFIG.imageSize).trim(),
       imageUseFullUrl: Boolean(parsed.imageUseFullUrl),
       useBackendProxy: Boolean(parsed.useBackendProxy),
+      updateRetryIntervalSeconds: normalizeConfigInteger(
+        parsed.updateRetryIntervalSeconds,
+        1,
+        600,
+        DEFAULT_AI_BOOK_CONFIG.updateRetryIntervalSeconds,
+      ),
+      updateMaxAttempts: normalizeConfigInteger(
+        parsed.updateMaxAttempts,
+        0,
+        1000,
+        DEFAULT_AI_BOOK_CONFIG.updateMaxAttempts,
+      ),
+      updateMaxChapters: normalizeConfigInteger(
+        parsed.updateMaxChapters,
+        0,
+        100000,
+        DEFAULT_AI_BOOK_CONFIG.updateMaxChapters,
+      ),
     }
   } catch {
     return { ...DEFAULT_AI_BOOK_CONFIG }
@@ -72,6 +93,24 @@ export function saveAiBookConfig(username: string | null | undefined, config: Ai
     imageSize: config.imageSize.trim(),
     imageUseFullUrl: Boolean(config.imageUseFullUrl),
     useBackendProxy: Boolean(config.useBackendProxy),
+    updateRetryIntervalSeconds: normalizeConfigInteger(
+      config.updateRetryIntervalSeconds,
+      1,
+      600,
+      DEFAULT_AI_BOOK_CONFIG.updateRetryIntervalSeconds,
+    ),
+    updateMaxAttempts: normalizeConfigInteger(
+      config.updateMaxAttempts,
+      0,
+      1000,
+      DEFAULT_AI_BOOK_CONFIG.updateMaxAttempts,
+    ),
+    updateMaxChapters: normalizeConfigInteger(
+      config.updateMaxChapters,
+      0,
+      100000,
+      DEFAULT_AI_BOOK_CONFIG.updateMaxChapters,
+    ),
   }
   localStorage.setItem(storageKey(username), JSON.stringify(next))
   return next
@@ -89,4 +128,11 @@ export function isAiBookImageConfigReady(config: AiBookConfig) {
 
 export function aiBookConfigStorageKey(username?: string | null) {
   return storageKey(username)
+}
+
+function normalizeConfigInteger(value: unknown, min: number, max: number, fallback: number) {
+  if (value === undefined || value === null || value === '') return fallback
+  const number = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(number)) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(number)))
 }

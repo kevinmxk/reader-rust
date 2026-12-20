@@ -22,19 +22,22 @@
 
         <div class="header-actions">
           <label class="enable-switch">
-            <input type="checkbox" :checked="memory.enabled" @change="toggleEnabled" />
+            <input type="checkbox" :checked="memory.enabled" :disabled="aiStore.isUpdating" @change="toggleEnabled" />
             <span></span>
             自动更新
           </label>
-          <button class="primary-btn" :disabled="aiStore.isBusy" @click="updateToCurrent">
-            {{ aiStore.phase === 'text' ? '更新中...' : '更新到当前进度' }}
+          <button v-if="aiStore.isUpdating" class="primary-btn stop-update-btn" :disabled="aiStore.isStopping" @click="stopUpdate">
+            {{ aiStore.isStopping ? '正在停止...' : '停止更新' }}
+          </button>
+          <button v-else class="primary-btn" :disabled="aiStore.isBusy" @click="updateToCurrent">
+            {{ aiStore.phase === 'map' ? '地图绘制中...' : aiStore.phase === 'saving' ? '保存中...' : '更新到当前进度' }}
           </button>
         </div>
       </header>
 
       <div v-if="statusNotice" class="status-strip" :class="{ error: statusNotice.isError }">
         <div class="status-main">
-          <strong>{{ statusNotice.isError ? '生成失败' : '状态' }}</strong>
+          <strong>{{ statusNotice.label }}</strong>
           <p>{{ statusNotice.summary }}</p>
         </div>
         <details v-if="statusNotice.detail" class="status-detail">
@@ -263,6 +266,79 @@
           </div>
         </section>
 
+        <section v-else-if="activeTab === 'ledger'" class="ledger-panel">
+          <article class="settings-card ledger-hero">
+            <div>
+              <h2>逐章更新台账</h2>
+              <p class="settings-hint">新版每次尝试都会把结果保存到服务器。旧版本已处理、但没有逐章明细的历史章节会单独标为“旧版覆盖”，不会算作逐章确认成功。</p>
+            </div>
+            <div class="ledger-progress">
+              <span>AI资料已处理至</span>
+              <strong v-if="ledgerSummary.processedIndex >= 0">{{ memory?.processedChapterTitle || `第 ${ledgerSummary.processedIndex + 1} 章` }}</strong>
+              <strong v-else>尚未更新</strong>
+              <small>当前阅读进度到第 {{ ledgerSummary.readingIndex + 1 }} 章</small>
+            </div>
+          </article>
+
+          <div v-if="aiStore.ledgerSyncError" class="ledger-sync-warning">
+            台账同步到服务器失败：{{ aiStore.ledgerSyncError }}
+          </div>
+
+          <div class="ledger-cards">
+            <div class="ledger-card"><span>逐章确认成功</span><strong>{{ ledgerSummary.counts.success }}</strong><small>有成功记录</small></div>
+            <div class="ledger-card"><span>按规则跳过</span><strong>{{ ledgerSummary.counts.skipped }}</strong><small>明确记录为无需 AI 更新</small></div>
+            <div class="ledger-card" :class="{ warning: ledgerSummary.counts.failed > 0 }"><span>失败 / 待重试</span><strong>{{ ledgerSummary.counts.failed }}</strong><small>保留尝试次数和最后错误</small></div>
+            <div class="ledger-card" :class="{ warning: ledgerSummary.counts.pending > 0 }"><span>已读但未更新</span><strong>{{ ledgerSummary.counts.pending }}</strong><small>还没有执行到这些章节</small></div>
+            <div class="ledger-card"><span>旧版覆盖</span><strong>{{ ledgerSummary.counts.legacy }}</strong><small>仅有旧进度，没有逐章明细</small></div>
+            <div class="ledger-card"><span>尚未读到</span><strong>{{ ledgerSummary.counts.unread }}</strong><small>超出当前阅读进度</small></div>
+          </div>
+
+          <section class="settings-card ledger-section">
+            <div class="settings-card-head">
+              <h2>还没有更新的已读章节</h2>
+              <span class="server-status" :class="{ active: !ledgerSummary.notUpdated.length }">
+                {{ ledgerSummary.notUpdated.length ? `${ledgerSummary.notUpdated.length} 章待处理` : '阅读范围内已全部覆盖' }}
+              </span>
+            </div>
+            <div v-if="ledgerSummary.notUpdated.length" class="ledger-rows">
+              <article v-for="row in ledgerSummary.notUpdated" :key="row.index" class="ledger-row">
+                <span class="ledger-index">索引 {{ row.index }}</span>
+                <div class="ledger-row-main">
+                  <strong>{{ row.title }}</strong>
+                  <p v-if="row.status === 'failed'">
+                    已尝试 {{ row.record?.attempts || 0 }} 次 · 最后错误：{{ row.record?.lastError || '未知错误' }}
+                    <template v-if="row.record?.updatedAt"> · {{ formatTime(row.record.updatedAt) }}</template>
+                  </p>
+                  <p v-else>已经读到，但还没轮到这一章更新。</p>
+                </div>
+                <span class="ledger-badge" :class="`ledger-${row.status}`">{{ ledgerStatusLabel(row.status) }}</span>
+              </article>
+            </div>
+            <p v-else class="settings-hint">当前阅读进度内的章节都有更新结果或旧版覆盖记录。</p>
+          </section>
+
+          <section class="settings-card ledger-section">
+            <div class="settings-card-head">
+              <h2>最近的新版逐章记录</h2>
+              <span class="server-status">{{ ledgerSummary.recorded.length }} 条</span>
+            </div>
+            <div v-if="ledgerSummary.recorded.length" class="ledger-rows">
+              <article v-for="row in ledgerSummary.recorded.slice(0, 50)" :key="row.index" class="ledger-row">
+                <span class="ledger-index">索引 {{ row.index }}</span>
+                <div class="ledger-row-main">
+                  <strong>{{ row.title }}</strong>
+                  <p>
+                    尝试 {{ row.record?.attempts || 0 }} 次 · {{ formatTime(row.record?.updatedAt || 0) }}
+                    <template v-if="row.record?.lastError"> · 成功前最后错误：{{ row.record.lastError }}</template>
+                  </p>
+                </div>
+                <span class="ledger-badge" :class="`ledger-${row.status}`">{{ ledgerStatusLabel(row.status) }}</span>
+              </article>
+            </div>
+            <p v-else class="settings-hint">新版还没有逐章记录。下一次更新成功、跳过或重试失败时，会自动写入这里。</p>
+          </section>
+        </section>
+
         <section v-else class="settings-panel">
           <article class="settings-card source-card">
             <div class="settings-card-head">
@@ -373,6 +449,30 @@
             </article>
           </div>
 
+          <article class="settings-card update-policy-card">
+            <div class="settings-card-head">
+              <h2>更新与重试策略</h2>
+              <span class="server-status active">失败不跳章</span>
+            </div>
+            <div class="settings-grid">
+              <label class="field">
+                <span>失败重试间隔（秒）</span>
+                <input v-model.number="configDraft.updateRetryIntervalSeconds" type="number" min="1" max="600" step="1" />
+              </label>
+              <label class="field">
+                <span>每章最多尝试次数（0 为无限）</span>
+                <input v-model.number="configDraft.updateMaxAttempts" type="number" min="0" max="1000" step="1" />
+              </label>
+              <label class="field span-2">
+                <span>单次最多更新章节数（0 为直到当前阅读进度）</span>
+                <input v-model.number="configDraft.updateMaxChapters" type="number" min="0" max="100000" step="1" />
+              </label>
+            </div>
+            <p class="settings-hint">
+              某一章更新失败时不会跳过：等待设定秒数后自动重试同一章，只有成功才继续下一章。默认每章可无限重试，单次最多连续更新 200 章；更新期间可随时点击顶部“停止更新”。未完成章节的已成功步骤会暂存在当前浏览器，重试时从断点继续。
+            </p>
+          </article>
+
           <div v-if="configDraft.modelSource === 'browser'" class="settings-footer">
             <label class="switch-line proxy-option">
               <input v-model="configDraft.useBackendProxy" type="checkbox" />
@@ -382,7 +482,7 @@
           </div>
           <div class="settings-actions">
             <button class="primary-btn" @click="saveConfig">保存配置</button>
-            <button class="danger-btn" @click="resetMemory">重置 AI资料</button>
+            <button class="danger-btn" :disabled="aiStore.isBusy" @click="resetMemory">重置 AI资料</button>
           </div>
 
           <section v-if="isServerModelAdmin" class="admin-model-panel">
@@ -529,10 +629,11 @@ import type {
   BookChapter,
 } from '../types'
 import { buildAiBookRelationshipGraph, layoutAiBookRelationshipGraph } from '../utils/aiBookGraph'
+import { buildAiBookLedgerSummary, type AiBookLedgerDisplayStatus } from '../utils/aiBookLedger'
 import { buildAiBookLocationRows, groupAiBookWorldview } from '../utils/aiBookPresentation'
 import { collapseWhitespace, summarizeDisplayError } from '../utils/httpError'
 
-type AiTab = 'overview' | 'characters' | 'relationships' | 'map' | 'settings'
+type AiTab = 'overview' | 'ledger' | 'characters' | 'relationships' | 'map' | 'settings'
 
 const EmptyState = defineComponent({
   props: { text: { type: String, required: true } },
@@ -560,6 +661,7 @@ const collapsedWorldviewCategories = ref(new Set<string>())
 
 const tabs: Array<{ key: AiTab; label: string }> = [
   { key: 'overview', label: '总览' },
+  { key: 'ledger', label: '更新台账' },
   { key: 'characters', label: '角色' },
   { key: 'relationships', label: '关系' },
   { key: 'map', label: '地图' },
@@ -567,6 +669,13 @@ const tabs: Array<{ key: AiTab; label: string }> = [
 ]
 
 const memory = computed(() => aiStore.memory)
+const currentLedger = computed(() => book.value ? aiStore.updateLedger.books[book.value.bookUrl] || null : null)
+const ledgerSummary = computed(() => buildAiBookLedgerSummary({
+  ledger: currentLedger.value,
+  chapters: chapters.value,
+  processedChapterIndex: memory.value?.processedChapterIndex,
+  readingIndex: resolveCurrentIndex(book.value),
+}))
 const canUseServerModel = computed(() => aiStore.canUseServerModel || aiStore.isServerModelAdmin)
 const isServerModelAdmin = computed(() => aiStore.isServerModelAdmin)
 const serverConfig = computed(() => aiStore.serverModelConfig?.config || null)
@@ -624,13 +733,15 @@ const statusNotice = computed(() => {
   const source = aiStore.statusText || memory.value?.lastError || ''
   if (!source.trim()) return null
   const isLastError = !aiStore.statusText && Boolean(memory.value?.lastError)
+  const isWaiting = aiStore.phase === 'waiting'
   const summary = summarizeDisplayError(source)
   const normalizedSource = collapseWhitespace(source)
   const hasDetail = normalizedSource !== summary && source.trim().length > summary.length + 20
   return {
+    label: isWaiting ? '等待重试' : aiStore.phase === 'error' || isLastError ? '生成失败' : '状态',
     summary,
     detail: hasDetail ? source.trim() : '',
-    isError: aiStore.phase === 'error' || isLastError,
+    isError: aiStore.phase === 'error' || isWaiting || isLastError,
   }
 })
 
@@ -693,35 +804,53 @@ async function toggleEnabled(event: Event) {
 
 async function updateToCurrent() {
   if (!book.value || !memory.value) return
-  const targetIndex = resolveCurrentIndex()
   if (!chapters.value.length) {
     appStore.showToast('目录未加载，无法更新', 'warning')
     return
   }
-  const startIndex = Math.max(0, (memory.value.processedChapterIndex ?? -1) + 1)
-  if (startIndex > targetIndex) {
-    appStore.showToast('当前进度已更新', 'success')
+  let latestBook: Book
+  try {
+    // Always use the server-side reading progress instead of a possibly stale tab/store value.
+    latestBook = await getShelfBook(book.value.bookUrl)
+    book.value = latestBook
+  } catch (error) {
+    appStore.showToast((error as Error).message || '读取当前阅读进度失败', 'error')
     return
   }
+  const targetIndex = resolveCurrentIndex(latestBook)
 
   try {
-    let currentMemory = memory.value
-    for (let index = startIndex; index <= targetIndex; index += 1) {
-      const chapter = chapters.value[index]
-      if (!chapter) continue
-      const chapterContent = await resolveChapterContent(index, chapter)
-      currentMemory = await aiStore.runChapterUpdate({
-        book: book.value,
-        chapter,
-        chapterContent,
-        current: currentMemory,
-        chapters: chapters.value,
-      })
+    const result = await aiStore.updateToCurrent({
+      book: latestBook,
+      chapters: chapters.value,
+      targetIndex,
+      getChapterContent: resolveChapterContent,
+    })
+    if (!result) return
+    if (result.outcome === 'stopped') {
+      appStore.showToast('已停止更新，已完成的章节已保存', 'success')
+      return
+    }
+    if (result.outcome === 'failed') {
+      appStore.showToast(result.error || 'AI资料更新失败', 'error')
+      return
+    }
+    if (result.outcome === 'nothing' || result.processedChapters === 0) {
+      appStore.showToast('当前进度已更新', 'success')
+      return
+    }
+    if (!result.reachedTarget) {
+      appStore.showToast(`本次已更新 ${result.processedChapters} 章，达到单次上限，可再次点击继续`, 'success')
+      return
     }
     appStore.showToast('AI资料已更新', 'success')
   } catch (error) {
     appStore.showToast((error as Error).message || 'AI资料更新失败', 'error')
   }
+}
+
+function stopUpdate() {
+  aiStore.stopUpdate()
 }
 
 async function redrawMap() {
@@ -796,11 +925,9 @@ async function resetMemory() {
   appStore.showToast('AI资料已重置', 'success')
 }
 
-function resolveCurrentIndex() {
-  if (readerStore.book?.bookUrl === book.value?.bookUrl) {
-    return Math.max(0, readerStore.currentIndex)
-  }
-  return Math.max(0, Math.min(chapters.value.length - 1, book.value?.durChapterIndex || 0))
+function resolveCurrentIndex(sourceBook: Book | null = book.value) {
+  const currentIndex = Math.max(0, Number(sourceBook?.durChapterIndex) || 0)
+  return Math.max(0, Math.min(chapters.value.length - 1, currentIndex))
 }
 
 async function resolveChapterContent(index: number, chapter: BookChapter) {
@@ -816,6 +943,18 @@ async function resolveChapterContent(index: number, chapter: BookChapter) {
 
 function formatTime(value: number) {
   return new Date(value).toLocaleString()
+}
+
+function ledgerStatusLabel(status: AiBookLedgerDisplayStatus) {
+  const labels: Record<AiBookLedgerDisplayStatus, string> = {
+    success: '成功',
+    skipped: '已跳过',
+    failed: '失败 / 待重试',
+    pending: '未更新',
+    legacy: '旧版覆盖',
+    unread: '未读到',
+  }
+  return labels[status]
 }
 
 function normalizeDisplayCharacters(characters: AiBookCharacter[]) {
@@ -1109,8 +1248,14 @@ function cloneServerModelConfig(config: AiServerModelConfig): AiServerModelConfi
   color: var(--color-danger, #d14b4b);
 }
 
+.stop-update-btn {
+  background: var(--color-danger, #d14b4b);
+  border-color: var(--color-danger, #d14b4b);
+}
+
 .primary-btn:disabled,
-.secondary-btn:disabled {
+.secondary-btn:disabled,
+.danger-btn:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
@@ -1827,6 +1972,167 @@ marker#graph-arrow path {
   text-align: center;
 }
 
+.ledger-panel {
+  display: grid;
+  gap: 14px;
+}
+
+.ledger-hero {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 16px;
+}
+
+.ledger-hero .settings-hint {
+  max-width: 720px;
+}
+
+.ledger-progress {
+  display: grid;
+  gap: 4px;
+  min-width: 220px;
+  padding: 12px 14px;
+  border: 1px solid var(--color-border-light);
+  border-radius: 10px;
+  background: var(--color-bg-sunken);
+}
+
+.ledger-progress span,
+.ledger-progress small {
+  color: var(--color-text-tertiary);
+  font-size: 12px;
+}
+
+.ledger-progress strong {
+  color: var(--color-text);
+  font-size: 15px;
+}
+
+.ledger-sync-warning {
+  padding: 10px 12px;
+  border: 1px solid rgba(209, 75, 75, 0.3);
+  border-radius: 8px;
+  background: rgba(209, 75, 75, 0.1);
+  color: var(--color-danger, #d14b4b);
+  font-size: 13px;
+}
+
+.ledger-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ledger-card {
+  display: grid;
+  gap: 4px;
+  padding: 14px 16px;
+  border: 1px solid var(--color-border-light);
+  border-radius: 10px;
+  background: var(--color-bg-elevated);
+  box-shadow: var(--shadow-xs);
+}
+
+.ledger-card span,
+.ledger-card small {
+  color: var(--color-text-tertiary);
+  font-size: 12px;
+}
+
+.ledger-card strong {
+  color: var(--color-text);
+  font-size: 24px;
+  line-height: 1.15;
+}
+
+.ledger-card.warning {
+  border-color: rgba(209, 75, 75, 0.3);
+  background: rgba(209, 75, 75, 0.06);
+}
+
+.ledger-section {
+  padding: 16px;
+}
+
+.ledger-rows {
+  display: grid;
+  gap: 8px;
+}
+
+.ledger-row {
+  display: grid;
+  grid-template-columns: 82px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border-light);
+  border-radius: 8px;
+  background: var(--color-bg-sunken);
+}
+
+.ledger-index {
+  color: var(--color-text-tertiary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ledger-row-main {
+  min-width: 0;
+}
+
+.ledger-row-main strong {
+  display: block;
+  overflow: hidden;
+  color: var(--color-text);
+  font-size: 14px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ledger-row-main p {
+  margin: 3px 0 0;
+  overflow-wrap: anywhere;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ledger-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--color-bg-elevated);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.ledger-badge.ledger-success {
+  background: rgba(54, 148, 87, 0.14);
+  color: #2f8556;
+}
+
+.ledger-badge.ledger-skipped {
+  background: rgba(74, 124, 191, 0.14);
+  color: #3f6fa8;
+}
+
+.ledger-badge.ledger-failed,
+.ledger-badge.ledger-pending {
+  background: rgba(209, 75, 75, 0.14);
+  color: var(--color-danger, #d14b4b);
+}
+
+.ledger-badge.ledger-legacy,
+.ledger-badge.ledger-unread {
+  color: var(--color-text-tertiary);
+}
+
 .settings-panel {
   display: grid;
   gap: 14px;
@@ -2063,6 +2369,27 @@ marker#graph-arrow path {
 
   .settings-grid {
     grid-template-columns: 1fr;
+  }
+
+  .ledger-hero {
+    flex-direction: column;
+  }
+
+  .ledger-progress {
+    box-sizing: border-box;
+    width: 100%;
+  }
+
+  .ledger-cards {
+    grid-template-columns: 1fr;
+  }
+
+  .ledger-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .ledger-row .ledger-index {
+    grid-column: 1 / -1;
   }
 
   .graph-detail {

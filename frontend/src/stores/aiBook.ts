@@ -1,23 +1,54 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { getAiModelConfig } from '../api/aiModel'
-import { deleteAiBookMemory, getAiBookMemory, saveAiBookMemory } from '../api/aiBook'
-import type { AiBookMemory, AiServerModelConfigResponse, Book, BookChapter } from '../types'
+import {
+  deleteAiBookMemory,
+  getAiBookMemory,
+  getReaderUserConfig,
+  saveAiBookMemory,
+  saveReaderUserConfig,
+} from '../api/aiBook'
+import type {
+  AiBookMemory,
+  AiBookUpdateLedgerDocument,
+  AiServerModelConfigResponse,
+  Book,
+  BookChapter,
+} from '../types'
 import { useAppStore } from './app'
 import { getAiBookConfig, saveAiBookConfig } from '../utils/aiBookConfig'
 import type { AiBookConfig } from '../types'
 import {
   applyMapFallbackToMemory,
   applyMapToMemory,
+  createAiBookUpdateCheckpoint,
   createEmptyAiBookMemory,
+  isAiBookUpdateCheckpointReusable,
   requestAiBookMapImage,
   requestAiBookMemoryUpdate,
   shouldRunAiBookAutoUpdate,
   uploadGeneratedMap,
 } from '../utils/aiBookGeneration'
+import type { AiBookUpdateCheckpoint } from '../utils/aiBookGeneration'
 import { shouldSkipAiBookChapter } from '../utils/aiBookChapterFilter'
+import {
+  createEmptyAiBookUpdateLedgerDocument,
+  normalizeAiBookUpdateLedgerDocument,
+  recordAiBookChapterOutcome,
+  removeAiBookUpdateLedger,
+} from '../utils/aiBookLedger'
+import {
+  getAiBookUpdatePolicy,
+  isAiBookAbortError,
+  runAiBookUpdate,
+} from '../utils/aiBookUpdateRunner'
+import type {
+  AiBookChapterAttemptResult,
+  AiBookUpdateEvent,
+  AiBookUpdateResult,
+} from '../utils/aiBookUpdateRunner'
 
-type GenerationPhase = 'idle' | 'loading' | 'text' | 'map' | 'saving' | 'error'
+type GenerationPhase = 'idle' | 'loading' | 'text' | 'waiting' | 'map' | 'saving' | 'error'
 interface LoadServerModelConfigOptions {
   force?: boolean
 }
@@ -29,6 +60,16 @@ export const useAiBookStore = defineStore('aiBook', () => {
   const phase = ref<GenerationPhase>('idle')
   const statusText = ref('')
   const updatingChapterKeys = new Set<string>()
+  const updateRunActive = ref(false)
+  const isStopping = ref(false)
+  const isUpdating = computed(() => updateRunActive.value)
+  const updateLedger = ref<AiBookUpdateLedgerDocument>(createEmptyAiBookUpdateLedgerDocument())
+  const ledgerSyncError = ref('')
+  let updateAbortController: AbortController | null = null
+  let ledgerBaseConfig: Record<string, unknown> = {}
+  let ledgerLoadedFor: string | null = null
+  let ledgerLoadPromise: Promise<void> | null = null
+  let ledgerWriteChain: Promise<void> = Promise.resolve()
 
   const username = computed(() => appStore.userInfo?.username || 'default')
   const config = ref<AiBookConfig>(getAiBookConfig(username.value))
@@ -75,11 +116,83 @@ export const useAiBookStore = defineStore('aiBook', () => {
     return config.value
   }
 
+  async function loadUpdateLedger(force = false) {
+    const userKey = username.value
+    if (!force && ledgerLoadedFor === userKey) return
+    if (!force && ledgerLoadPromise) return ledgerLoadPromise
+    const request = (async () => {
+      try {
+        const raw = await getReaderUserConfig()
+        ledgerBaseConfig = isPlainRecord(raw) ? raw : {}
+        updateLedger.value = normalizeAiBookUpdateLedgerDocument(ledgerBaseConfig.aiBookUpdateLedgers)
+        ledgerLoadedFor = userKey
+        ledgerSyncError.value = ''
+      } catch (error) {
+        if (getErrorMessage(error).includes('没有备份文件')) {
+          ledgerBaseConfig = {}
+          updateLedger.value = createEmptyAiBookUpdateLedgerDocument()
+          ledgerLoadedFor = userKey
+          ledgerSyncError.value = ''
+        } else {
+          ledgerSyncError.value = getErrorMessage(error)
+        }
+      }
+    })()
+    ledgerLoadPromise = request
+    request.then(() => {
+      if (ledgerLoadPromise === request) ledgerLoadPromise = null
+    })
+    return request
+  }
+
+  function persistUpdateLedger(next: AiBookUpdateLedgerDocument) {
+    updateLedger.value = next
+    const snapshot = next
+    const write = ledgerWriteChain.catch(() => undefined).then(async () => {
+      try {
+        const merged = { ...ledgerBaseConfig, aiBookUpdateLedgers: snapshot }
+        await saveReaderUserConfig(merged)
+        ledgerBaseConfig = merged
+        ledgerSyncError.value = ''
+      } catch (error) {
+        ledgerSyncError.value = getErrorMessage(error)
+      }
+    })
+    ledgerWriteChain = write
+    return write
+  }
+
+  async function finalizeChapterLedger(
+    book: Book,
+    chapter: BookChapter,
+    result: AiBookChapterAttemptResult,
+  ) {
+    if (!result.ok && result.aborted) return result
+    if (ledgerLoadedFor !== username.value) {
+      await loadUpdateLedger()
+    }
+    const status = result.ok ? (result.skipped ? 'skipped' : 'success') : 'failed'
+    const next = recordAiBookChapterOutcome(updateLedger.value, {
+      bookUrl: book.bookUrl,
+      bookName: book.name,
+      chapter,
+      status,
+      error: result.ok ? undefined : result.error,
+    })
+    if (ledgerLoadedFor === username.value) {
+      await persistUpdateLedger(next)
+    } else {
+      updateLedger.value = next
+    }
+    return result
+  }
+
   async function load(book: Book) {
     loading.value = true
     try {
       const saved = await getAiBookMemory(book.bookUrl)
       memory.value = saved || createEmptyAiBookMemory(book)
+      await loadUpdateLedger()
       return memory.value
     } finally {
       loading.value = false
@@ -111,7 +224,13 @@ export const useAiBookStore = defineStore('aiBook', () => {
   }
 
   async function reset(book: Book) {
+    updateAbortController?.abort()
+    clearAiBookUpdateCheckpoint(username.value, book.bookUrl)
     await deleteAiBookMemory(book.bookUrl)
+    await loadUpdateLedger()
+    if (ledgerLoadedFor === username.value) {
+      await persistUpdateLedger(removeAiBookUpdateLedger(updateLedger.value, book.bookUrl))
+    }
     memory.value = createEmptyAiBookMemory(book)
     phase.value = 'idle'
     statusText.value = ''
@@ -128,84 +247,291 @@ export const useAiBookStore = defineStore('aiBook', () => {
       ? memory.value
       : await getAiBookMemory(params.book.bookUrl).catch(() => null)
     if (!current?.enabled) return null
+    if (updateRunActive.value) return current
 
     const currentConfig = refreshConfig()
     if (!shouldRunAiBookAutoUpdate(current, params.chapter.index, currentConfig)) {
       return current
     }
-    return runChapterUpdate({ ...params, current, allowSkip: true })
+    phase.value = 'text'
+    statusText.value = `更新 ${params.chapter.title} 的 AI 资料...`
+    const result = await finalizeChapterLedger(params.book, params.chapter, await attemptChapterUpdate({
+      book: params.book,
+      chapter: params.chapter,
+      chapterContent: params.chapterContent,
+      current,
+      chapters: params.chapters,
+      config: currentConfig,
+    }))
+    return result.memory
   }
 
-  async function runChapterUpdate(params: {
+  async function updateToCurrent(params: {
+    book: Book
+    chapters: BookChapter[]
+    targetIndex: number
+    getChapterContent: (index: number, chapter: BookChapter) => Promise<string>
+  }): Promise<AiBookUpdateResult | null> {
+    if (updateRunActive.value || updateAbortController) return null
+    const currentConfig = refreshConfig()
+    const policy = getAiBookUpdatePolicy(currentConfig)
+    const current = memory.value?.bookUrl === params.book.bookUrl ? memory.value : await load(params.book)
+    const controller = new AbortController()
+    updateAbortController = controller
+    updateRunActive.value = true
+    isStopping.value = false
+    const checkpointKey = aiBookUpdateCheckpointStorageKey(username.value, params.book.bookUrl)
+    let chapterCheckpoint: AiBookUpdateCheckpoint | null = null
+
+    try {
+      const result = await runAiBookUpdate({
+        book: params.book,
+        chapters: params.chapters,
+        memory: current,
+        targetIndex: params.targetIndex,
+        policy,
+        signal: controller.signal,
+        attemptChapter: async ({ chapter, index, memory: attemptMemory, signal }) => {
+          const checkpointParams = {
+            config: currentConfig,
+            book: params.book,
+            chapter,
+            memory: attemptMemory,
+          }
+          if (!chapterCheckpoint || chapterCheckpoint.chapterIndex !== chapter.index) {
+            const saved = readAiBookUpdateCheckpoint(checkpointKey)
+            chapterCheckpoint = saved && isAiBookUpdateCheckpointReusable(saved, checkpointParams)
+              ? saved
+              : createAiBookUpdateCheckpoint(checkpointParams)
+          }
+          const checkpoint = chapterCheckpoint
+          const syncCheckpoint = () => {
+            if (checkpoint && isAiBookUpdateCheckpointReusable(checkpoint, checkpointParams)) {
+              writeAiBookUpdateCheckpoint(checkpointKey, checkpoint)
+            } else {
+              clearAiBookUpdateCheckpoint(username.value, params.book.bookUrl)
+            }
+          }
+
+          try {
+            let chapterContent: string
+            try {
+              chapterContent = await params.getChapterContent(index, chapter)
+            } catch (error) {
+              if (signal.aborted || isAiBookAbortError(error)) {
+                return { ok: false, aborted: true, error: '已停止更新', memory: attemptMemory }
+              }
+              return finalizeChapterLedger(
+                params.book,
+                chapter,
+                await recordChapterFailure(params.book, attemptMemory, getErrorMessage(error)),
+              )
+            }
+            if (signal.aborted) {
+              return { ok: false, aborted: true, error: '已停止更新', memory: attemptMemory }
+            }
+
+            const result = await attemptChapterUpdate({
+              book: params.book,
+              chapter,
+              chapterContent,
+              current: attemptMemory,
+              chapters: params.chapters,
+              config: currentConfig,
+              signal,
+              checkpoint,
+            })
+            if (result.ok) {
+              clearAiBookUpdateCheckpoint(username.value, params.book.bookUrl)
+              chapterCheckpoint = null
+            } else {
+              syncCheckpoint()
+            }
+            return finalizeChapterLedger(params.book, chapter, result)
+          } catch (error) {
+            if (signal.aborted || isAiBookAbortError(error)) {
+              syncCheckpoint()
+              return { ok: false, aborted: true, error: '已停止更新', memory: attemptMemory }
+            }
+            const failure = await recordChapterFailure(params.book, attemptMemory, getErrorMessage(error))
+            syncCheckpoint()
+            return finalizeChapterLedger(params.book, chapter, failure)
+          }
+        },
+        onEvent: (event) => handleUpdateEvent(event, params.chapters),
+      })
+      memory.value = result.memory
+      applyUpdateOutcome(result, params.chapters)
+      return result
+    } catch (error) {
+      const message = getErrorMessage(error)
+      phase.value = 'error'
+      statusText.value = message
+      scheduleErrorReset()
+      throw error
+    } finally {
+      if (updateAbortController === controller) {
+        updateAbortController = null
+      }
+      updateRunActive.value = false
+      isStopping.value = false
+    }
+  }
+
+  function stopUpdate() {
+    if (!updateAbortController || isStopping.value) return
+    isStopping.value = true
+    statusText.value = '正在停止更新...'
+    updateAbortController.abort()
+  }
+
+  function handleUpdateEvent(event: AiBookUpdateEvent, chapters: BookChapter[]) {
+    if (isStopping.value) return
+    if (event.type === 'attempt') {
+      phase.value = 'text'
+      statusText.value = `更新第 ${event.index + 1} 章《${chapters[event.index]?.title || event.chapter.title}》的 AI 资料`
+        + `${event.attempt > 1 ? `（第 ${event.attempt} 次尝试）` : ''}...`
+      return
+    }
+    if (event.type === 'retry-wait') {
+      phase.value = 'waiting'
+      const title = chapters[event.index]?.title || event.chapter.title
+      statusText.value = `第 ${event.index + 1} 章《${title}》更新失败：${event.error}；`
+        + `${formatRetryDelay(event.delayMs)}后自动重试同一章（第 ${event.nextAttempt} 次尝试）`
+      return
+    }
+    if (event.type === 'failed') {
+      phase.value = 'error'
+      statusText.value = `第 ${event.index + 1} 章《${event.chapter.title}》更新失败，`
+        + `${event.attempts > 1 ? `已尝试 ${event.attempts} 次，` : ''}已停止：${event.error}`
+    }
+  }
+
+  function applyUpdateOutcome(result: AiBookUpdateResult, chapters: BookChapter[]) {
+    if (result.outcome === 'completed') {
+      phase.value = 'idle'
+      if (!result.reachedTarget && result.processedChapters > 0) {
+        const processed = result.memory.processedChapterIndex
+        statusText.value = `本次已更新 ${result.processedChapters} 章，当前已到第 ${(processed ?? -1) + 1} 章；再次点击“更新到当前进度”可继续`
+      } else {
+        statusText.value = ''
+      }
+      return
+    }
+    if (result.outcome === 'stopped') {
+      phase.value = 'idle'
+      statusText.value = '已停止更新。已完成的章节进度已保存，未完成的章节不会跳过。'
+      return
+    }
+    if (result.outcome === 'failed') {
+      phase.value = 'error'
+      if (!statusText.value.startsWith('第 ')) {
+        const index = result.stoppedAtIndex ?? result.startIndex
+        const title = chapters[index]?.title
+        statusText.value = `第 ${index + 1} 章${title ? `《${title}》` : ''}更新失败，已停止：${result.error || 'AI 资料更新失败'}`
+      }
+      scheduleErrorReset()
+      return
+    }
+    phase.value = 'idle'
+    statusText.value = ''
+  }
+
+  async function attemptChapterUpdate(params: {
     book: Book
     chapter: BookChapter
     chapterContent: string
-    current?: AiBookMemory
-    allowSkip?: boolean
+    current: AiBookMemory
     chapters?: BookChapter[]
-  }) {
-    const currentConfig = refreshConfig()
-    const current = params.current || (memory.value?.bookUrl === params.book.bookUrl ? memory.value : await load(params.book))
-    if (params.allowSkip && !shouldRunAiBookAutoUpdate(current, params.chapter.index, currentConfig)) {
-      return current
-    }
-
+    config: AiBookConfig
+    signal?: AbortSignal
+    checkpoint?: AiBookUpdateCheckpoint
+  }): Promise<AiBookChapterAttemptResult> {
+    const current = params.current
     if (shouldSkipAiBookChapter(params.chapter, params.chapters || [])) {
-      return saveSkippedChapterMemory(params.book, params.chapter, current)
+      try {
+        return { ok: true, skipped: true, memory: await saveSkippedChapterMemory(params.book, params.chapter, current) }
+      } catch (error) {
+        return recordChapterFailure(params.book, current, getErrorMessage(error))
+      }
     }
 
     const key = `${params.book.bookUrl}::${params.chapter.index}`
-    if (updatingChapterKeys.has(key)) return current
+    if (updatingChapterKeys.has(key)) {
+      return { ok: false, memory: current, error: '该章节正在其他任务中更新，请稍后重试' }
+    }
     updatingChapterKeys.add(key)
     phase.value = 'text'
     statusText.value = `更新 ${params.chapter.title} 的 AI 资料...`
 
     try {
       const update = await requestAiBookMemoryUpdate({
-        config: currentConfig,
+        config: params.config,
         book: params.book,
         chapter: params.chapter,
         chapterContent: params.chapterContent,
         memory: current,
+        signal: params.signal,
+        checkpoint: params.checkpoint,
       })
+      if (params.signal?.aborted) {
+        return { ok: false, aborted: true, error: '已停止更新', memory: current }
+      }
+
       let next = await saveAiBookMemory(update.memory)
       memory.value = next
-
       if (update.shouldRegenerateMap && update.mapPrompt) {
         next = await redrawMap(params.book, update.mapPrompt, params.chapter.index, next)
       }
-
       phase.value = 'idle'
       statusText.value = ''
-      return next
+      return { ok: true, memory: next }
     } catch (error) {
-      const message = (error as Error).message || 'AI 资料更新失败'
-      phase.value = 'error'
-      statusText.value = message
-      const failed: AiBookMemory = {
-        ...current,
-        bookUrl: params.book.bookUrl,
-        bookName: params.book.name,
-        author: params.book.author,
-        lastError: message,
-        updatedAt: Date.now(),
+      if (params.signal?.aborted || isAiBookAbortError(error)) {
+        return { ok: false, aborted: true, error: '已停止更新', memory: current }
       }
-      memory.value = await saveAiBookMemory(failed).catch(() => failed)
-      return memory.value
+      return recordChapterFailure(params.book, current, getErrorMessage(error))
     } finally {
       updatingChapterKeys.delete(key)
-      if (phase.value === 'error') {
-        window.setTimeout(() => {
-          if (phase.value === 'error') {
-            phase.value = 'idle'
-            statusText.value = ''
-          }
-        }, 3000)
-      }
     }
   }
 
-  async function saveSkippedChapterMemory(book: Book, chapter: BookChapter, current: AiBookMemory) {
+  async function recordChapterFailure(book: Book, current: AiBookMemory, message: string): Promise<AiBookChapterAttemptResult> {
+    phase.value = 'error'
+    statusText.value = message
+    const failed: AiBookMemory = {
+      ...current,
+      bookUrl: book.bookUrl,
+      bookName: book.name,
+      author: book.author,
+      lastError: message,
+      updatedAt: Date.now(),
+    }
+    memory.value = await saveAiBookMemory(failed).catch(() => failed)
+    scheduleErrorReset()
+    return { ok: false, memory: memory.value, error: message }
+  }
+
+  function scheduleErrorReset() {
+    if (typeof window === 'undefined') return
+    window.setTimeout(() => {
+      if (phase.value === 'error') {
+        phase.value = 'idle'
+        statusText.value = ''
+      }
+    }, 3000)
+  }
+
+  function getErrorMessage(error: unknown) {
+    return (error as Error)?.message || 'AI 资料更新失败'
+  }
+
+  function formatRetryDelay(delayMs: number) {
+    const seconds = delayMs / 1000
+    return `${Number.isInteger(seconds) ? seconds : seconds.toFixed(1)} 秒`
+  }
+
+  function saveSkippedChapterMemory(book: Book, chapter: BookChapter, current: AiBookMemory) {
     const next: AiBookMemory = {
       ...current,
       bookUrl: book.bookUrl,
@@ -216,8 +542,10 @@ export const useAiBookStore = defineStore('aiBook', () => {
       lastError: undefined,
       updatedAt: Date.now(),
     }
-    memory.value = await saveAiBookMemory(next).catch(() => next)
-    return memory.value
+    return saveAiBookMemory(next).then((saved) => {
+      memory.value = saved
+      return saved
+    })
   }
 
   async function redrawMap(book: Book, prompt?: string, sourceChapterIndex?: number, currentMemory?: AiBookMemory) {
@@ -272,6 +600,10 @@ export const useAiBookStore = defineStore('aiBook', () => {
     phase,
     statusText,
     isBusy,
+    isUpdating,
+    isStopping,
+    updateLedger,
+    ledgerSyncError,
     config,
     serverModelConfig,
     canUseServerModel,
@@ -284,10 +616,49 @@ export const useAiBookStore = defineStore('aiBook', () => {
     setEnabled,
     reset,
     autoUpdateCompletedChapter,
-    runChapterUpdate,
+    updateToCurrent,
+    stopUpdate,
     redrawMap,
   }
 })
+
+const AI_BOOK_UPDATE_CHECKPOINT_PREFIX = 'reader-ai-book-update-checkpoint:'
+
+function aiBookUpdateCheckpointStorageKey(username: string, bookUrl: string) {
+  return `${AI_BOOK_UPDATE_CHECKPOINT_PREFIX}${username}:${bookUrl}`
+}
+
+function readAiBookUpdateCheckpoint(key: string): AiBookUpdateCheckpoint | null {
+  try {
+    const raw = localStorage.getItem(key)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<AiBookUpdateCheckpoint>
+    if (parsed.version !== 1 || !Array.isArray(parsed.messages)) return null
+    return parsed as AiBookUpdateCheckpoint
+  } catch {
+    return null
+  }
+}
+
+function writeAiBookUpdateCheckpoint(key: string, checkpoint: AiBookUpdateCheckpoint) {
+  try {
+    localStorage.setItem(key, JSON.stringify(checkpoint))
+  } catch {
+    // A full or disabled localStorage must not prevent chapter retries.
+  }
+}
+
+function clearAiBookUpdateCheckpoint(username: string, bookUrl: string) {
+  try {
+    localStorage.removeItem(aiBookUpdateCheckpointStorageKey(username, bookUrl))
+  } catch {
+    // Ignore unavailable storage during cleanup.
+  }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
 
 function buildFallbackMapPrompt(memory: AiBookMemory, book: Book) {
   const locations = memory.locations

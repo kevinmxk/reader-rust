@@ -12,6 +12,7 @@ import type {
 } from '../types'
 import { isAiBookConfigReady, isAiBookImageConfigReady } from './aiBookConfig'
 import { summarizeHttpErrorBody } from './httpError'
+import { throwIfAiBookAborted } from './aiBookUpdateRunner'
 
 export type AiBookChatMessage = {
   role: 'system' | 'user' | 'assistant' | 'tool'
@@ -30,6 +31,18 @@ export type AiBookToolCall = {
   }
 }
 
+export interface AiBookUpdateCheckpoint {
+  version: 1
+  bookUrl: string
+  chapterIndex: number
+  chapterUrl: string
+  baseProcessedChapterIndex?: number
+  modelSource: AiBookConfig['modelSource']
+  textModel: string
+  nextStep: number
+  messages: AiBookChatMessage[]
+}
+
 export interface BuildPromptParams {
   bookName: string
   chapterTitle: string
@@ -45,6 +58,8 @@ export interface GenerateMemoryParams {
   chapterContent: string
   memory: AiBookMemory
   fetchImpl?: typeof fetch
+  signal?: AbortSignal
+  checkpoint?: AiBookUpdateCheckpoint
 }
 
 export interface GenerateMapParams {
@@ -92,6 +107,7 @@ interface AiProxyRequestParams {
   path: '/v1/chat/completions' | '/v1/images/generations'
   body: Record<string, unknown>
   fetchImpl: typeof fetch
+  signal?: AbortSignal
 }
 
 interface AiBookRawModelUpdate {
@@ -185,6 +201,56 @@ export function shouldRunAiBookAutoUpdate(
     return false
   }
   return true
+}
+
+export function createAiBookUpdateCheckpoint(params: {
+  config: AiBookConfig
+  book: Book
+  chapter: BookChapter
+  memory: AiBookMemory
+}): AiBookUpdateCheckpoint {
+  return {
+    version: 1,
+    bookUrl: params.book.bookUrl,
+    chapterIndex: params.chapter.index,
+    chapterUrl: params.chapter.url,
+    baseProcessedChapterIndex: params.memory.processedChapterIndex,
+    modelSource: params.config.modelSource,
+    textModel: params.config.textModel,
+    nextStep: 0,
+    messages: [],
+  }
+}
+
+export function isAiBookUpdateCheckpointReusable(
+  checkpoint: AiBookUpdateCheckpoint | null | undefined,
+  params: {
+    config: AiBookConfig
+    book: Book
+    chapter: BookChapter
+    memory: AiBookMemory
+  },
+): boolean {
+  return Boolean(
+    checkpoint
+    && checkpoint.version === 1
+    && checkpoint.bookUrl === params.book.bookUrl
+    && checkpoint.chapterIndex === params.chapter.index
+    && checkpoint.chapterUrl === params.chapter.url
+    && checkpoint.baseProcessedChapterIndex === params.memory.processedChapterIndex
+    && checkpoint.modelSource === params.config.modelSource
+    && checkpoint.textModel === params.config.textModel
+    && checkpoint.nextStep > 0
+    && checkpoint.nextStep < MAX_AI_BOOK_AGENT_STEPS
+    && Array.isArray(checkpoint.messages)
+    && checkpoint.messages.length > 0,
+  )
+}
+
+export function invalidateAiBookUpdateCheckpoint(checkpoint: AiBookUpdateCheckpoint) {
+  checkpoint.chapterIndex = -1
+  checkpoint.nextStep = 0
+  checkpoint.messages = []
 }
 
 export function buildAiBookPromptMessages({
@@ -293,16 +359,38 @@ export async function requestAiBookMemoryUpdate({
   chapterContent,
   memory,
   fetchImpl = fetch,
+  signal,
+  checkpoint,
 }: GenerateMemoryParams): Promise<AiBookModelUpdate> {
-  const messages: AiBookChatMessage[] = buildAiBookPromptMessages({
-    bookName: book.name,
-    chapterTitle: chapter.title,
-    chapterIndex: chapter.index,
-    chapterContent,
-    memory,
-  })
+  const checkpointParams = { config, book, chapter, memory }
+  let messages: AiBookChatMessage[]
+  let nextStep = 0
+  if (checkpoint && isAiBookUpdateCheckpointReusable(checkpoint, checkpointParams)) {
+    messages = checkpoint.messages
+    nextStep = checkpoint.nextStep
+  } else {
+    messages = buildAiBookPromptMessages({
+      bookName: book.name,
+      chapterTitle: chapter.title,
+      chapterIndex: chapter.index,
+      chapterContent,
+      memory,
+    })
+    if (checkpoint) {
+      checkpoint.version = 1
+      checkpoint.bookUrl = book.bookUrl
+      checkpoint.chapterIndex = chapter.index
+      checkpoint.chapterUrl = chapter.url
+      checkpoint.baseProcessedChapterIndex = memory.processedChapterIndex
+      checkpoint.modelSource = config.modelSource
+      checkpoint.textModel = config.textModel
+      checkpoint.nextStep = 0
+      checkpoint.messages = messages
+    }
+  }
 
-  for (let step = 0; step < MAX_AI_BOOK_AGENT_STEPS; step += 1) {
+  for (let step = nextStep; step < MAX_AI_BOOK_AGENT_STEPS; step += 1) {
+    throwIfAiBookAborted(signal)
     const response = await requestModelJson({
       config,
       baseUrl: config.textBaseUrl,
@@ -310,6 +398,7 @@ export async function requestAiBookMemoryUpdate({
       fullUrl: config.textUseFullUrl,
       path: '/v1/chat/completions',
       fetchImpl,
+      signal,
       body: {
         model: config.textModel,
         messages,
@@ -318,6 +407,7 @@ export async function requestAiBookMemoryUpdate({
         temperature: 0.2,
       },
     })
+    throwIfAiBookAborted(signal)
 
     if (!response.ok) {
       throw new Error(await readModelError(response, 'AI 资料生成失败'))
@@ -351,16 +441,24 @@ export async function requestAiBookMemoryUpdate({
           finalUpdate = coerceModelUpdate(result.raw, memory, book, chapter)
         }
       }
-      if (finalUpdate) return finalUpdate
+      if (finalUpdate) {
+        if (checkpoint) invalidateAiBookUpdateCheckpoint(checkpoint)
+        return finalUpdate
+      }
+      if (checkpoint) checkpoint.nextStep = step + 1
       continue
     }
 
     const content = message?.content
     if (content) {
-      return coerceModelUpdate(parseJsonContent(content), memory, book, chapter)
+      const update = coerceModelUpdate(parseJsonContent(content), memory, book, chapter)
+      if (checkpoint) invalidateAiBookUpdateCheckpoint(checkpoint)
+      return update
     }
+    if (checkpoint) checkpoint.nextStep = step + 1
   }
 
+  if (checkpoint) invalidateAiBookUpdateCheckpoint(checkpoint)
   throw new Error('AI 资料生成超过工具调用轮次限制')
 }
 
@@ -1074,6 +1172,7 @@ async function requestModelJson({
   path,
   body,
   fetchImpl,
+  signal,
 }: AiProxyRequestParams) {
   if (config.modelSource === 'server') {
     return fetchImpl('/reader3/aiProxy', {
@@ -1088,6 +1187,7 @@ async function requestModelJson({
         path,
         body,
       }),
+      ...(signal ? { signal } : {}),
     })
   }
 
@@ -1106,6 +1206,7 @@ async function requestModelJson({
         fullUrl,
         body,
       }),
+      ...(signal ? { signal } : {}),
     })
   }
 
@@ -1113,6 +1214,7 @@ async function requestModelJson({
     method: 'POST',
     headers: buildModelHeaders(apiKey),
     body: JSON.stringify(body),
+    ...(signal ? { signal } : {}),
   })
 }
 

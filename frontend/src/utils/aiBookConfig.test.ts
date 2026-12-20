@@ -27,6 +27,9 @@ describe('aiBookConfig', () => {
       imageSize: '1024x1024',
       imageUseFullUrl: false,
       useBackendProxy: true,
+      updateRetryIntervalSeconds: 12,
+      updateMaxAttempts: 3,
+      updateMaxChapters: 50,
     })
     saveAiBookConfig('bob', {
       modelSource: 'browser',
@@ -40,6 +43,9 @@ describe('aiBookConfig', () => {
       imageSize: '1792x1024',
       imageUseFullUrl: true,
       useBackendProxy: false,
+      updateRetryIntervalSeconds: 7,
+      updateMaxAttempts: 0,
+      updateMaxChapters: 0,
     })
 
     expect(getAiBookConfig('alice')).toMatchObject({
@@ -53,6 +59,9 @@ describe('aiBookConfig', () => {
       imageSize: '1024x1024',
       imageUseFullUrl: false,
       useBackendProxy: true,
+      updateRetryIntervalSeconds: 12,
+      updateMaxAttempts: 3,
+      updateMaxChapters: 50,
     })
     expect(getAiBookConfig('bob').textApiKey).toBe('bob-text-key')
     expect(getAiBookConfig('bob').imageApiKey).toBe('bob-image-key')
@@ -75,6 +84,9 @@ describe('aiBookConfig', () => {
       imageSize: '1024x1024',
       imageUseFullUrl: false,
       useBackendProxy: false,
+      updateRetryIntervalSeconds: 5,
+      updateMaxAttempts: 0,
+      updateMaxChapters: 200,
     })
     expect(isAiBookConfigReady(getAiBookConfig('guest'))).toBe(true)
     expect(isAiBookImageConfigReady(getAiBookConfig('guest'))).toBe(false)
@@ -109,6 +121,35 @@ describe('aiBookConfig', () => {
       imageSize: '1024x1792',
       imageUseFullUrl: false,
       useBackendProxy: false,
+      updateRetryIntervalSeconds: 5,
+      updateMaxAttempts: 0,
+      updateMaxChapters: 200,
+    })
+  })
+
+  it('normalizes invalid update policy values while keeping zero meaningful', () => {
+    saveAiBookConfig('policy', {
+      ...DEFAULT_AI_BOOK_CONFIG,
+      updateRetryIntervalSeconds: 0,
+      updateMaxAttempts: -5,
+      updateMaxChapters: 9999999,
+    })
+    expect(getAiBookConfig('policy')).toMatchObject({
+      updateRetryIntervalSeconds: 1,
+      updateMaxAttempts: 0,
+      updateMaxChapters: 100000,
+    })
+
+    saveAiBookConfig('policy', {
+      ...DEFAULT_AI_BOOK_CONFIG,
+      updateRetryIntervalSeconds: Number.NaN,
+      updateMaxAttempts: 2.9,
+      updateMaxChapters: 0,
+    })
+    expect(getAiBookConfig('policy')).toMatchObject({
+      updateRetryIntervalSeconds: 5,
+      updateMaxAttempts: 2,
+      updateMaxChapters: 0,
     })
   })
 })
