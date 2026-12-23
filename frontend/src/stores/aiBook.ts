@@ -33,6 +33,7 @@ import type { AiBookUpdateCheckpoint } from '../utils/aiBookGeneration'
 import { shouldSkipAiBookChapter } from '../utils/aiBookChapterFilter'
 import {
   createEmptyAiBookUpdateLedgerDocument,
+  mergeAiBookUpdateLedgerDocuments,
   normalizeAiBookUpdateLedgerDocument,
   recordAiBookChapterOutcome,
   removeAiBookUpdateLedger,
@@ -150,9 +151,22 @@ export const useAiBookStore = defineStore('aiBook', () => {
     const snapshot = next
     const write = ledgerWriteChain.catch(() => undefined).then(async () => {
       try {
-        const merged = { ...ledgerBaseConfig, aiBookUpdateLedgers: snapshot }
+        const fresh = await getReaderUserConfig()
+        const baseConfig = isPlainRecord(fresh) ? { ...fresh } : { ...ledgerBaseConfig }
+        const knownRunnerToken = typeof ledgerBaseConfig.aiBookRunnerToken === 'string'
+          ? ledgerBaseConfig.aiBookRunnerToken.trim()
+          : ''
+        if (!baseConfig.aiBookRunnerToken && knownRunnerToken) {
+          baseConfig.aiBookRunnerToken = knownRunnerToken
+        }
+        const mergedLedger = mergeAiBookUpdateLedgerDocuments(
+          normalizeAiBookUpdateLedgerDocument(baseConfig.aiBookUpdateLedgers),
+          snapshot,
+        )
+        const merged = { ...baseConfig, aiBookUpdateLedgers: mergedLedger }
         await saveReaderUserConfig(merged)
         ledgerBaseConfig = merged
+        updateLedger.value = mergeAiBookUpdateLedgerDocuments(updateLedger.value, mergedLedger)
         ledgerSyncError.value = ''
       } catch (error) {
         ledgerSyncError.value = getErrorMessage(error)
@@ -425,11 +439,22 @@ export const useAiBookStore = defineStore('aiBook', () => {
     }
     if (result.outcome === 'failed') {
       phase.value = 'error'
+      const finalError = result.error || 'AI 资料更新失败'
       if (!statusText.value.startsWith('第 ')) {
         const index = result.stoppedAtIndex ?? result.startIndex
         const title = chapters[index]?.title
-        statusText.value = `第 ${index + 1} 章${title ? `《${title}》` : ''}更新失败，已停止：${result.error || 'AI 资料更新失败'}`
+        statusText.value = `第 ${index + 1} 章${title ? `《${title}》` : ''}更新失败，已停止：${finalError}`
       }
+      const lastIndex = result.memory.processedChapterIndex
+      void saveAiBookMemory({
+        ...result.memory,
+        lastError: finalError,
+        updatedAt: Date.now(),
+      }).then((saved) => {
+        if (saved && (saved.processedChapterIndex ?? -1) <= (lastIndex ?? -1)) {
+          memory.value = saved
+        }
+      }).catch(() => undefined)
       scheduleErrorReset()
       return
     }
@@ -496,20 +521,10 @@ export const useAiBookStore = defineStore('aiBook', () => {
     }
   }
 
-  async function recordChapterFailure(book: Book, current: AiBookMemory, message: string): Promise<AiBookChapterAttemptResult> {
+  async function recordChapterFailure(_book: Book, current: AiBookMemory, message: string): Promise<AiBookChapterAttemptResult> {
     phase.value = 'error'
     statusText.value = message
-    const failed: AiBookMemory = {
-      ...current,
-      bookUrl: book.bookUrl,
-      bookName: book.name,
-      author: book.author,
-      lastError: message,
-      updatedAt: Date.now(),
-    }
-    memory.value = await saveAiBookMemory(failed).catch(() => failed)
-    scheduleErrorReset()
-    return { ok: false, memory: memory.value, error: message }
+    return { ok: false, memory: current, error: message }
   }
 
   function scheduleErrorReset() {
@@ -609,6 +624,7 @@ export const useAiBookStore = defineStore('aiBook', () => {
     canUseServerModel,
     isServerModelAdmin,
     loadServerModelConfig,
+    loadUpdateLedger,
     refreshConfig,
     persistConfig,
     load,

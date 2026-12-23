@@ -199,3 +199,38 @@ ul, ol {
     opacity: 1;
   }
 }
+
+@media (max-width: 640px) {
+  .toast-container {
+    top: calc(68px + var(--safe-area-top, 0px));
+    right: 12px;
+    left: 12px;
+    align-items: stretch;
+  }
+
+  .toast {
+    max-width: 100%;
+    box-sizing: border-box;
+    overflow-wrap: anywhere;
+  }
+}
+
+.bottom-nav-shell {
+  transition: transform 0.25s ease, opacity 0.2s ease;
+}
+
+.app-main.with-bottom-nav {
+  transition: padding-bottom 0.25s ease;
+}
+
+@media (max-width: 768px) {
+  html.ai-mobile-immersive .bottom-nav-shell {
+    transform: translate(-50%, calc(100% + 40px));
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  html.ai-mobile-immersive .app-main.with-bottom-nav {
+    padding-bottom: calc(12px + var(--safe-area-bottom, 0px));
+  }
+}

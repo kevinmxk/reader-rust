@@ -165,7 +165,8 @@ describe('aiBook store chapter update loop', () => {
     expect(requestAiBookMemoryUpdateMock.mock.calls.map(([params]) => params.chapter.index)).toEqual([1, 1, 1, 2])
     expect(seenCheckpointSteps).toEqual([0, 1, 2, 0])
     expect(getChapterContent.mock.calls.map(([index]) => index)).toEqual([1, 1, 1, 2])
-    expect(saveAiBookMemoryMock.mock.calls.map(([memory]) => memory.processedChapterIndex)).toEqual([0, 0, 1, 2])
+    expect(saveAiBookMemoryMock.mock.calls.map(([memory]) => memory.processedChapterIndex)).toEqual([1, 2])
+    expect(saveAiBookMemoryMock.mock.calls.every(([memory]) => !memory.lastError)).toBe(true)
     expect(store.memory?.processedChapterIndex).toBe(2)
     expect(store.phase).toBe('idle')
     expect(store.isUpdating).toBe(false)
@@ -250,6 +251,57 @@ describe('aiBook store chapter update loop', () => {
       lastError: 'HTTP 429',
     })
     expect(store.updateLedger.books[book.bookUrl].chapters['2']).toBeUndefined()
+    expect(saveAiBookMemoryMock).toHaveBeenCalledTimes(1)
+    expect(saveAiBookMemoryMock.mock.calls[0][0]).toMatchObject({
+      processedChapterIndex: 0,
+      lastError: 'HTTP 429',
+    })
+  })
+
+  it('merges fresh server config and concurrent runner ledger entries before saving', async () => {
+    requestAiBookMemoryUpdateMock.mockRejectedValue(new Error('HTTP 429'))
+    const otherChapter = { title: '第99章', url: 'chapter://98', index: 98 }
+    getReaderUserConfigMock.mockResolvedValue({
+      aiBookRunnerToken: 'keep-me',
+      aiBookUpdateLedgers: {
+        version: 1,
+        books: {
+          [book.bookUrl]: {
+            version: 1,
+            bookUrl: book.bookUrl,
+            updatedAt: 500,
+            chapters: {
+              '98': {
+                chapterIndex: 98,
+                chapterTitle: otherChapter.title,
+                status: 'success',
+                attempts: 1,
+                updatedAt: 500,
+              },
+            },
+          },
+        },
+      },
+    })
+    const store = useAiBookStore()
+    store.memory = createMemory(0)
+    const pending = store.updateToCurrent({
+      book,
+      chapters: createChapters(4),
+      targetIndex: 2,
+      getChapterContent: vi.fn(async () => '章节正文'),
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    store.stopUpdate()
+    await pending
+
+    const persisted = saveReaderUserConfigMock.mock.calls.at(-1)?.[0] as {
+      aiBookRunnerToken?: string
+      aiBookUpdateLedgers: { books: Record<string, { chapters: Record<string, { status: string }> }> }
+    }
+    expect(persisted.aiBookRunnerToken).toBe('keep-me')
+    expect(persisted.aiBookUpdateLedgers.books[book.bookUrl].chapters['98']).toMatchObject({ status: 'success' })
+    expect(persisted.aiBookUpdateLedgers.books[book.bookUrl].chapters['1']).toMatchObject({ status: 'failed' })
   })
 })
 

@@ -95,6 +95,33 @@ export function recordAiBookChapterOutcome(
   }
 }
 
+export function mergeAiBookUpdateLedgerDocuments(
+  base: AiBookUpdateLedgerDocument,
+  extra: AiBookUpdateLedgerDocument,
+): AiBookUpdateLedgerDocument {
+  const out = normalizeAiBookUpdateLedgerDocument(base)
+  for (const [bookUrl, extraBook] of Object.entries(extra.books || {})) {
+    if (!extraBook) continue
+    const existing = out.books[bookUrl]
+    if (!existing) {
+      out.books[bookUrl] = {
+        ...extraBook,
+        chapters: { ...extraBook.chapters },
+      }
+      continue
+    }
+    existing.updatedAt = Math.max(existing.updatedAt || 0, extraBook.updatedAt || 0)
+    if (extraBook.bookName) existing.bookName = extraBook.bookName
+    for (const [key, record] of Object.entries(extraBook.chapters || {})) {
+      const prev = existing.chapters[key]
+      if (!prev || (record.updatedAt || 0) >= (prev.updatedAt || 0)) {
+        existing.chapters[key] = { ...record, attempts: Math.max(record.attempts || 0, prev?.attempts || 0) }
+      }
+    }
+  }
+  return out
+}
+
 export function removeAiBookUpdateLedger(
   document: AiBookUpdateLedgerDocument,
   bookUrl: string,

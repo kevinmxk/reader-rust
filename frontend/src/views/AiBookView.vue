@@ -6,6 +6,7 @@
     </div>
 
     <div v-else-if="book && memory" class="ai-shell">
+      <div class="header-fold" :class="{ collapsed: isHeaderCollapsed }">
       <header class="ai-header">
         <div class="title-stack">
           <div class="title-row">
@@ -21,21 +22,41 @@
         </div>
 
         <div class="header-actions">
-          <label class="enable-switch">
+          <label class="enable-switch" title="在当前阅读页面内自动更新">
             <input type="checkbox" :checked="memory.enabled" :disabled="aiStore.isUpdating" @change="toggleEnabled" />
             <span></span>
             自动更新
           </label>
-          <button v-if="aiStore.isUpdating" class="primary-btn stop-update-btn" :disabled="aiStore.isStopping" @click="stopUpdate">
-            {{ aiStore.isStopping ? '正在停止...' : '停止更新' }}
+          <button
+            class="secondary-btn follow-btn"
+            :class="{ active: isFollowActive }"
+            :disabled="bgActionBusy || (aiStore.isUpdating && !isFollowActive)"
+            title="开启后由 NAS 后台服务持续跟踪阅读进度更新 AI 资料，关闭或刷新浏览器都不受影响"
+            @click="toggleFollowMode"
+          >
+            {{ isFollowActive ? '后台跟随中' : '后台跟随' }}
           </button>
-          <button v-else class="primary-btn" :disabled="aiStore.isBusy" @click="updateToCurrent">
-            {{ aiStore.phase === 'map' ? '地图绘制中...' : aiStore.phase === 'saving' ? '保存中...' : '更新到当前进度' }}
+          <button
+            v-if="aiStore.isUpdating || isBgTaskActiveForBook"
+            class="primary-btn stop-update-btn"
+            :disabled="aiStore.isStopping || (bgActionBusy && !aiStore.isUpdating)"
+            @click="stopUpdate"
+          >
+            {{ aiStore.isStopping || bgBookTask?.status === 'stopping' ? '正在停止...' : isBgTaskActiveForBook && !aiStore.isUpdating ? '停止后台更新' : '停止更新' }}
+          </button>
+          <button
+            v-else
+            class="primary-btn"
+            :disabled="aiStore.isBusy"
+            title="由 NAS 后台服务更新到当前阅读进度，关闭浏览器也会继续"
+            @click="updateToCurrent"
+          >
+            {{ aiStore.phase === 'map' ? '地图绘制中...' : aiStore.phase === 'saving' ? '保存中...' : '后台更新到当前进度' }}
           </button>
         </div>
       </header>
 
-      <div v-if="statusNotice" class="status-strip" :class="{ error: statusNotice.isError }">
+      <div v-if="statusNotice" class="status-strip" :class="{ error: statusNotice.isError, background: statusNotice.background }">
         <div class="status-main">
           <strong>{{ statusNotice.label }}</strong>
           <p>{{ statusNotice.summary }}</p>
@@ -45,6 +66,20 @@
           <pre>{{ statusNotice.detail }}</pre>
         </details>
       </div>
+      </div>
+
+      <button
+        v-if="isHeaderCollapsed"
+        type="button"
+        class="mobile-compact-bar"
+        title="展开顶部信息"
+        @click="expandHeader"
+      >
+        <span class="compact-dot" :class="{ active: isBgTaskActiveForBook }"></span>
+        <span class="compact-title">{{ book.name }}</span>
+        <span class="compact-state">{{ isFollowActive ? '跟随中' : '已折叠' }}</span>
+        <span class="compact-expand">展开</span>
+      </button>
 
       <nav class="tabs">
         <button v-for="tab in tabs" :key="tab.key" :class="{ active: activeTab === tab.key }" @click="activeTab = tab.key">
@@ -52,7 +87,7 @@
         </button>
       </nav>
 
-      <main class="ai-content">
+      <main ref="aiContentRef" class="ai-content" @scroll.passive="onContentScroll">
         <section v-if="activeTab === 'overview'" class="overview-grid">
           <div class="overview-main">
             <h2>总览</h2>
@@ -294,48 +329,86 @@
           </div>
 
           <section class="settings-card ledger-section">
-            <div class="settings-card-head">
-              <h2>还没有更新的已读章节</h2>
-              <span class="server-status" :class="{ active: !ledgerSummary.notUpdated.length }">
-                {{ ledgerSummary.notUpdated.length ? `${ledgerSummary.notUpdated.length} 章待处理` : '阅读范围内已全部覆盖' }}
+            <button
+              type="button"
+              class="settings-card-head ledger-section-toggle"
+              :class="{ 'is-collapsed': notUpdatedCollapsed }"
+              :aria-expanded="!notUpdatedCollapsed"
+              @click="toggleNotUpdatedSection"
+            >
+              <h2><span class="fold-caret" :class="{ open: !notUpdatedCollapsed }"></span>还没有更新的已读章节</h2>
+              <span class="ledger-head-right">
+                <span class="server-status" :class="{ active: !ledgerSummary.notUpdated.length }">
+                  {{ ledgerSummary.notUpdated.length ? `${ledgerSummary.notUpdated.length} 章待处理` : '阅读范围内已全部覆盖' }}
+                </span>
+                <span class="ledger-toggle-text">{{ notUpdatedCollapsed ? '展开' : '收起' }}</span>
               </span>
-            </div>
-            <div v-if="ledgerSummary.notUpdated.length" class="ledger-rows">
-              <article v-for="row in ledgerSummary.notUpdated" :key="row.index" class="ledger-row">
-                <span class="ledger-index">索引 {{ row.index }}</span>
-                <div class="ledger-row-main">
-                  <strong>{{ row.title }}</strong>
-                  <p v-if="row.status === 'failed'">
-                    已尝试 {{ row.record?.attempts || 0 }} 次 · 最后错误：{{ row.record?.lastError || '未知错误' }}
-                    <template v-if="row.record?.updatedAt"> · {{ formatTime(row.record.updatedAt) }}</template>
-                  </p>
-                  <p v-else>已经读到，但还没轮到这一章更新。</p>
-                </div>
-                <span class="ledger-badge" :class="`ledger-${row.status}`">{{ ledgerStatusLabel(row.status) }}</span>
-              </article>
-            </div>
-            <p v-else class="settings-hint">当前阅读进度内的章节都有更新结果或旧版覆盖记录。</p>
+            </button>
+            <template v-if="!notUpdatedCollapsed">
+              <div v-if="ledgerSummary.notUpdated.length" class="ledger-rows">
+                <article v-for="row in visibleNotUpdatedRows" :key="row.index" class="ledger-row">
+                  <span class="ledger-index">索引 {{ row.index }}</span>
+                  <div class="ledger-row-main">
+                    <strong>{{ row.title }}</strong>
+                    <p v-if="row.status === 'failed'">
+                      已尝试 {{ row.record?.attempts || 0 }} 次 · 最后错误：{{ row.record?.lastError || '未知错误' }}
+                      <template v-if="row.record?.updatedAt"> · {{ formatTime(row.record.updatedAt) }}</template>
+                    </p>
+                    <p v-else>已经读到，但还没轮到这一章更新。</p>
+                  </div>
+                  <span class="ledger-badge" :class="`ledger-${row.status}`">{{ ledgerStatusLabel(row.status) }}</span>
+                </article>
+              </div>
+              <p v-else class="settings-hint">当前阅读进度内的章节都有更新结果或旧版覆盖记录。</p>
+              <button
+                v-if="ledgerSummary.notUpdated.length > LEDGER_PREVIEW_COUNT"
+                type="button"
+                class="ledger-more-btn"
+                @click="notUpdatedShowAll = !notUpdatedShowAll"
+              >
+                {{ notUpdatedShowAll ? `收起为前 ${LEDGER_PREVIEW_COUNT} 条` : `展开全部 ${ledgerSummary.notUpdated.length} 章` }}
+              </button>
+            </template>
           </section>
 
           <section class="settings-card ledger-section">
-            <div class="settings-card-head">
-              <h2>最近的新版逐章记录</h2>
-              <span class="server-status">{{ ledgerSummary.recorded.length }} 条</span>
-            </div>
-            <div v-if="ledgerSummary.recorded.length" class="ledger-rows">
-              <article v-for="row in ledgerSummary.recorded.slice(0, 50)" :key="row.index" class="ledger-row">
-                <span class="ledger-index">索引 {{ row.index }}</span>
-                <div class="ledger-row-main">
-                  <strong>{{ row.title }}</strong>
-                  <p>
-                    尝试 {{ row.record?.attempts || 0 }} 次 · {{ formatTime(row.record?.updatedAt || 0) }}
-                    <template v-if="row.record?.lastError"> · 成功前最后错误：{{ row.record.lastError }}</template>
-                  </p>
-                </div>
-                <span class="ledger-badge" :class="`ledger-${row.status}`">{{ ledgerStatusLabel(row.status) }}</span>
-              </article>
-            </div>
-            <p v-else class="settings-hint">新版还没有逐章记录。下一次更新成功、跳过或重试失败时，会自动写入这里。</p>
+            <button
+              type="button"
+              class="settings-card-head ledger-section-toggle"
+              :class="{ 'is-collapsed': recordedCollapsed }"
+              :aria-expanded="!recordedCollapsed"
+              @click="toggleRecordedSection"
+            >
+              <h2><span class="fold-caret" :class="{ open: !recordedCollapsed }"></span>最近的新版逐章记录</h2>
+              <span class="ledger-head-right">
+                <span class="server-status">{{ ledgerSummary.recorded.length }} 条</span>
+                <span class="ledger-toggle-text">{{ recordedCollapsed ? '展开' : '收起' }}</span>
+              </span>
+            </button>
+            <template v-if="!recordedCollapsed">
+              <div v-if="ledgerSummary.recorded.length" class="ledger-rows">
+                <article v-for="row in visibleRecordedRows" :key="row.index" class="ledger-row">
+                  <span class="ledger-index">索引 {{ row.index }}</span>
+                  <div class="ledger-row-main">
+                    <strong>{{ row.title }}</strong>
+                    <p>
+                      尝试 {{ row.record?.attempts || 0 }} 次 · {{ formatTime(row.record?.updatedAt || 0) }}
+                      <template v-if="row.record?.lastError"> · 成功前最后错误：{{ row.record.lastError }}</template>
+                    </p>
+                  </div>
+                  <span class="ledger-badge" :class="`ledger-${row.status}`">{{ ledgerStatusLabel(row.status) }}</span>
+                </article>
+              </div>
+              <p v-else class="settings-hint">新版还没有逐章记录。下一次更新成功、跳过或重试失败时，会自动写入这里。</p>
+              <button
+                v-if="ledgerSummary.recorded.length > LEDGER_PREVIEW_COUNT"
+                type="button"
+                class="ledger-more-btn"
+                @click="recordedShowAll = !recordedShowAll"
+              >
+                {{ recordedShowAll ? `收起为前 ${LEDGER_PREVIEW_COUNT} 条` : `展开更多（最近 ${Math.min(50, ledgerSummary.recorded.length)} 条）` }}
+              </button>
+            </template>
           </section>
         </section>
 
@@ -469,7 +542,7 @@
               </label>
             </div>
             <p class="settings-hint">
-              某一章更新失败时不会跳过：等待设定秒数后自动重试同一章，只有成功才继续下一章。默认每章可无限重试，单次最多连续更新 200 章；更新期间可随时点击顶部“停止更新”。未完成章节的已成功步骤会暂存在当前浏览器，重试时从断点继续。
+              某一章更新失败时不会跳过：等待设定秒数后自动重试同一章，只有成功才继续下一章。默认每章可无限重试；顶部“后台更新到当前进度”与“后台跟随”由 NAS 上的常驻服务执行，关闭或刷新浏览器都会继续，断点暂存在 NAS 上，重启服务后自动续跑。
             </p>
           </article>
 
@@ -611,7 +684,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineComponent, h, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineComponent, h, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { saveAiModelConfig } from '../api/aiModel'
 import { getBookContent, getChapterList, getShelfBook } from '../api/bookshelf'
@@ -632,6 +705,13 @@ import { buildAiBookRelationshipGraph, layoutAiBookRelationshipGraph } from '../
 import { buildAiBookLedgerSummary, type AiBookLedgerDisplayStatus } from '../utils/aiBookLedger'
 import { buildAiBookLocationRows, groupAiBookWorldview } from '../utils/aiBookPresentation'
 import { collapseWhitespace, summarizeDisplayError } from '../utils/httpError'
+import {
+  fetchBackgroundRunnerStatus,
+  isBackgroundTaskActive,
+  startBackgroundRunnerTask,
+  stopBackgroundRunnerTask,
+  type BackgroundRunnerStatus,
+} from '../utils/aiBookBackgroundRunner'
 
 type AiTab = 'overview' | 'ledger' | 'characters' | 'relationships' | 'map' | 'settings'
 
@@ -650,6 +730,48 @@ const readerStore = useReaderStore()
 
 const loading = ref(true)
 const activeTab = ref<AiTab>('overview')
+const aiContentRef = ref<HTMLElement | null>(null)
+const isHeaderCollapsed = ref(false)
+let lastContentScrollTop = 0
+let scrollGestureDelta = 0
+watch(isHeaderCollapsed, (collapsed) => {
+  document.documentElement.classList.toggle('ai-mobile-immersive', collapsed)
+})
+watch(activeTab, () => {
+  isHeaderCollapsed.value = false
+  scrollGestureDelta = 0
+  lastContentScrollTop = 0
+  aiContentRef.value?.scrollTo({ top: 0 })
+})
+
+function expandHeader() {
+  isHeaderCollapsed.value = false
+  scrollGestureDelta = 0
+}
+
+function onContentScroll(event: Event) {
+  const el = event.target as HTMLElement
+  const top = el.scrollTop
+  const step = top - lastContentScrollTop
+  lastContentScrollTop = top
+  if (!window.matchMedia('(max-width: 768px)').matches) {
+    isHeaderCollapsed.value = false
+    scrollGestureDelta = 0
+    return
+  }
+  if (Math.abs(step) < 0.5) return
+  if ((step > 0 && scrollGestureDelta < 0) || (step < 0 && scrollGestureDelta > 0)) {
+    scrollGestureDelta = 0
+  }
+  scrollGestureDelta += step
+  if (!isHeaderCollapsed.value && top > 100 && scrollGestureDelta > 80) {
+    isHeaderCollapsed.value = true
+    scrollGestureDelta = 0
+  } else if (isHeaderCollapsed.value && (top < 40 || scrollGestureDelta < -180)) {
+    isHeaderCollapsed.value = false
+    scrollGestureDelta = 0
+  }
+}
 const book = ref<Book | null>(null)
 const chapters = ref<BookChapter[]>([])
 const configDraft = reactive<AiBookConfig>({ ...aiStore.config })
@@ -676,6 +798,29 @@ const ledgerSummary = computed(() => buildAiBookLedgerSummary({
   processedChapterIndex: memory.value?.processedChapterIndex,
   readingIndex: resolveCurrentIndex(book.value),
 }))
+const LEDGER_PREVIEW_COUNT = 10
+const notUpdatedCollapsed = ref(false)
+const recordedCollapsed = ref(false)
+const notUpdatedShowAll = ref(false)
+const recordedShowAll = ref(false)
+const visibleNotUpdatedRows = computed(() => {
+  const rows = ledgerSummary.value.notUpdated
+  return notUpdatedShowAll.value ? rows : rows.slice(0, LEDGER_PREVIEW_COUNT)
+})
+const visibleRecordedRows = computed(() => {
+  const rows = ledgerSummary.value.recorded.slice(0, 50)
+  return recordedShowAll.value ? rows : rows.slice(0, LEDGER_PREVIEW_COUNT)
+})
+
+function toggleNotUpdatedSection() {
+  notUpdatedCollapsed.value = !notUpdatedCollapsed.value
+  if (notUpdatedCollapsed.value) notUpdatedShowAll.value = false
+}
+
+function toggleRecordedSection() {
+  recordedCollapsed.value = !recordedCollapsed.value
+  if (recordedCollapsed.value) recordedShowAll.value = false
+}
 const canUseServerModel = computed(() => aiStore.canUseServerModel || aiStore.isServerModelAdmin)
 const isServerModelAdmin = computed(() => aiStore.isServerModelAdmin)
 const serverConfig = computed(() => aiStore.serverModelConfig?.config || null)
@@ -729,7 +874,64 @@ const progressText = computed(() => {
   if (index == null) return '尚未生成'
   return `已更新至第 ${index + 1} 章`
 })
+const bgStatus = ref<BackgroundRunnerStatus | null>(null)
+const bgActionBusy = ref(false)
+let bgPollTimer: ReturnType<typeof setInterval> | null = null
+let bgPolling = false
+let lastBgProcessedSeen: number | null = null
+let lastBgMemoryRefreshAt = 0
+
+const bgBookTask = computed(() => {
+  const currentBook = book.value
+  const status = bgStatus.value
+  if (!currentBook || !status) return null
+  if (status.task && status.task.bookUrl === currentBook.bookUrl) return status.task
+  return status.lastByBook[currentBook.bookUrl] || null
+})
+const isBgTaskActiveForBook = computed(() => isBackgroundTaskActive(bgBookTask.value))
+const isFollowActive = computed(() => {
+  const task = bgBookTask.value
+  return isBackgroundTaskActive(task) && task?.mode === 'follow'
+})
+
 const statusNotice = computed(() => {
+  const bgTask = bgBookTask.value
+  if (!aiStore.isUpdating && bgTask) {
+    if (isBackgroundTaskActive(bgTask)) {
+      return {
+        label: bgTask.status === 'waiting'
+          ? '后台等待重试'
+          : bgTask.status === 'idle-waiting'
+            ? '后台跟随中'
+            : bgTask.status === 'stopping'
+              ? '后台停止中'
+              : bgTask.mode === 'follow' ? '后台跟随更新中' : '后台更新中',
+        summary: bgTask.message,
+        detail: bgTask.lastError || '',
+        isError: false,
+        background: true,
+      }
+    }
+    if (bgTask.status === 'failed') {
+      return {
+        label: '后台更新已停止',
+        summary: bgTask.message,
+        detail: bgTask.lastError || '',
+        isError: true,
+        background: false,
+      }
+    }
+    if (bgTask.status === 'completed') {
+      return {
+        label: '后台更新完成',
+        summary: bgTask.message,
+        detail: '',
+        isError: false,
+        background: true,
+      }
+    }
+  }
+
   const source = aiStore.statusText || memory.value?.lastError || ''
   if (!source.trim()) return null
   const isLastError = !aiStore.statusText && Boolean(memory.value?.lastError)
@@ -738,10 +940,15 @@ const statusNotice = computed(() => {
   const normalizedSource = collapseWhitespace(source)
   const hasDetail = normalizedSource !== summary && source.trim().length > summary.length + 20
   return {
-    label: isWaiting ? '等待重试' : aiStore.phase === 'error' || isLastError ? '生成失败' : '状态',
-    summary,
+    label: isWaiting
+      ? '等待重试'
+      : aiStore.phase === 'error' ? '生成失败' : isLastError ? '上次尝试提示' : '状态',
+    summary: isLastError
+      ? `${summary}（重试未在进行中，点击“后台更新到当前进度”可在 NAS 后台继续自动重试，关闭浏览器也不中断）`
+      : summary,
     detail: hasDetail ? source.trim() : '',
-    isError: aiStore.phase === 'error' || isWaiting || isLastError,
+    isError: aiStore.phase === 'error' || isWaiting,
+    background: false,
   }
 })
 
@@ -779,6 +986,8 @@ onMounted(async () => {
       bookUrl: book.value.bookUrl,
       bookSourceUrl: book.value.origin,
     }).catch(() => [])
+    void pollBackgroundStatus()
+    bgPollTimer = setInterval(() => void pollBackgroundStatus(), 3000)
   } catch (error) {
     appStore.showToast((error as Error).message || 'AI资料加载失败', 'error')
     router.replace('/')
@@ -786,6 +995,49 @@ onMounted(async () => {
     loading.value = false
   }
 })
+
+onBeforeUnmount(() => {
+  document.documentElement.classList.remove('ai-mobile-immersive')
+  if (bgPollTimer) {
+    clearInterval(bgPollTimer)
+    bgPollTimer = null
+  }
+})
+
+async function pollBackgroundStatus() {
+  if (bgPolling) return
+  bgPolling = true
+  try {
+    const prevActive = isBgTaskActiveForBook.value
+    const next = await fetchBackgroundRunnerStatus()
+    bgStatus.value = next
+    const currentBook = book.value
+    if (!currentBook) return
+    const task = next.task?.bookUrl === currentBook.bookUrl ? next.task : next.lastByBook[currentBook.bookUrl]
+    if (!task) return
+
+    const processed = task.processedChapters || 0
+    const finishedNow = prevActive && !isBackgroundTaskActive(task)
+    const advanced = lastBgProcessedSeen != null && processed > lastBgProcessedSeen
+    lastBgProcessedSeen = processed
+
+    const now = Date.now()
+    if (finishedNow || (advanced && now - lastBgMemoryRefreshAt > 8000)) {
+      lastBgMemoryRefreshAt = now
+      await Promise.all([
+        aiStore.load(currentBook).catch(() => undefined),
+        aiStore.loadUpdateLedger(true).catch(() => undefined),
+      ])
+    } else if (isBackgroundTaskActive(task) && activeTab.value === 'ledger' && now - lastBgMemoryRefreshAt > 10000) {
+      lastBgMemoryRefreshAt = now
+      void aiStore.loadUpdateLedger(true)
+    }
+  } catch {
+    // Keep last known snapshot; local controls still work when runner is offline.
+  } finally {
+    bgPolling = false
+  }
+}
 
 function goBack() {
   router.back()
@@ -808,9 +1060,9 @@ async function updateToCurrent() {
     appStore.showToast('目录未加载，无法更新', 'warning')
     return
   }
+  if (bgActionBusy.value) return
   let latestBook: Book
   try {
-    // Always use the server-side reading progress instead of a possibly stale tab/store value.
     latestBook = await getShelfBook(book.value.bookUrl)
     book.value = latestBook
   } catch (error) {
@@ -819,6 +1071,50 @@ async function updateToCurrent() {
   }
   const targetIndex = resolveCurrentIndex(latestBook)
 
+  bgActionBusy.value = true
+  try {
+    const task = await startBackgroundRunnerTask({
+      bookUrl: latestBook.bookUrl,
+      mode: 'once',
+      targetIndex,
+      config: resolveBackgroundModelConfig(),
+    })
+    bgStatus.value = {
+      ...(bgStatus.value || {
+        ok: true,
+        running: true,
+        desiredMode: 'once',
+        desiredBookUrl: latestBook.bookUrl,
+        task: null,
+        lastByBook: {},
+        serverTime: Date.now(),
+      }),
+      task,
+      lastByBook: { ...(bgStatus.value?.lastByBook || {}), [latestBook.bookUrl]: task },
+    }
+    appStore.showToast('已交给 NAS 后台更新，关闭或刷新浏览器都会继续', 'success')
+    return
+  } catch (error) {
+    appStore.showToast(
+      `后台服务未连接（${(error as Error).message || '未知原因'}），本次改用当前页面更新，请保持页面开启`,
+      'warning',
+    )
+  } finally {
+    bgActionBusy.value = false
+  }
+
+  await runLocalUpdateToCurrent(latestBook, targetIndex)
+}
+
+function resolveBackgroundModelConfig() {
+  const current = aiStore.refreshConfig()
+  if (current.modelSource === 'browser' && !current.textBaseUrl.trim() && aiStore.canUseServerModel) {
+    return { ...current, modelSource: 'server' as const, useBackendProxy: true }
+  }
+  return current
+}
+
+async function runLocalUpdateToCurrent(latestBook: Book, targetIndex: number) {
   try {
     const result = await aiStore.updateToCurrent({
       book: latestBook,
@@ -849,8 +1145,68 @@ async function updateToCurrent() {
   }
 }
 
-function stopUpdate() {
-  aiStore.stopUpdate()
+async function stopUpdate() {
+  const bookUrl = book.value?.bookUrl
+  const tasks: Promise<unknown>[] = []
+  if (aiStore.isUpdating) aiStore.stopUpdate()
+  if (isBgTaskActiveForBook.value && bookUrl) {
+    bgActionBusy.value = true
+    tasks.push(
+      stopBackgroundRunnerTask(bookUrl)
+        .then(() => pollBackgroundStatus())
+        .catch((error) => {
+          appStore.showToast((error as Error).message || '停止后台更新失败', 'error')
+        })
+        .finally(() => {
+          bgActionBusy.value = false
+        }),
+    )
+  }
+  await Promise.all(tasks)
+}
+
+async function toggleFollowMode() {
+  if (!book.value || bgActionBusy.value) return
+  const bookUrl = book.value.bookUrl
+  bgActionBusy.value = true
+  try {
+    if (isFollowActive.value) {
+      await stopBackgroundRunnerTask(bookUrl)
+      await pollBackgroundStatus()
+      appStore.showToast('已关闭后台跟随更新，已完成的章节均已保存', 'success')
+      return
+    }
+    if (!chapters.value.length) {
+      appStore.showToast('目录未加载，无法开启后台跟随', 'warning')
+      return
+    }
+    const latestBook = await getShelfBook(bookUrl)
+    book.value = latestBook
+    const task = await startBackgroundRunnerTask({
+      bookUrl,
+      mode: 'follow',
+      targetIndex: resolveCurrentIndex(latestBook),
+      config: resolveBackgroundModelConfig(),
+    })
+    bgStatus.value = {
+      ...(bgStatus.value || {
+        ok: true,
+        running: true,
+        desiredMode: 'follow',
+        desiredBookUrl: bookUrl,
+        task: null,
+        lastByBook: {},
+        serverTime: Date.now(),
+      }),
+      task,
+      lastByBook: { ...(bgStatus.value?.lastByBook || {}), [bookUrl]: task },
+    }
+    appStore.showToast('已开启后台跟随：NAS 会持续跟踪阅读进度更新 AI 资料，关闭浏览器也会继续', 'success')
+  } catch (error) {
+    appStore.showToast((error as Error).message || '后台跟随操作失败', 'error')
+  } finally {
+    bgActionBusy.value = false
+  }
 }
 
 async function redrawMap() {
@@ -1268,6 +1624,17 @@ function cloneServerModelConfig(config: AiServerModelConfig): AiServerModelConfi
   gap: 12px;
 }
 
+.header-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.follow-btn.active {
+  border-color: var(--color-primary);
+  color: var(--color-primary);
+  background: rgba(201, 127, 58, 0.1);
+}
+
 .enable-switch {
   display: inline-flex;
   align-items: center;
@@ -1324,6 +1691,10 @@ function cloneServerModelConfig(config: AiServerModelConfig): AiServerModelConfi
 
 .status-strip.error {
   background: rgba(209, 75, 75, 0.12);
+}
+
+.status-strip.background {
+  background: rgba(63, 145, 95, 0.12);
 }
 
 .status-main {
@@ -2336,17 +2707,324 @@ marker#graph-arrow path {
   justify-content: flex-end;
 }
 
+.ledger-section-toggle {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ledger-section-toggle.is-collapsed {
+  margin-bottom: 0;
+}
+
+.ledger-section-toggle h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ledger-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.fold-caret {
+  width: 7px;
+  height: 7px;
+  border-right: 2px solid var(--color-text-tertiary);
+  border-bottom: 2px solid var(--color-text-tertiary);
+  transform: rotate(-45deg);
+  transition: transform var(--duration-fast);
+}
+
+.fold-caret.open {
+  transform: rotate(45deg) translate(-1px, -1px);
+}
+
+.ledger-toggle-text {
+  color: var(--color-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ledger-more-btn {
+  display: block;
+  width: 100%;
+  margin-top: 10px;
+  padding: 8px 12px;
+  border: 1px dashed var(--color-border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-primary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ledger-more-btn:hover {
+  border-color: var(--color-primary-border);
+  background: rgba(201, 127, 58, 0.06);
+}
+
+.mobile-compact-bar {
+  display: none;
+}
+
 @media (max-width: 768px) {
   .ai-shell {
-    padding: 16px;
+    padding: 10px 12px 12px;
   }
 
-  .ai-header,
-  .header-actions,
-  .map-toolbar,
-  .panel-toolbar {
-    align-items: stretch;
+  .header-fold {
+    max-height: 620px;
+    overflow: hidden;
+    transition: max-height 0.25s ease, opacity 0.2s ease;
+  }
+
+  .header-fold.collapsed {
+    max-height: 0;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .mobile-compact-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 36px;
+    margin-top: 6px;
+    padding: 4px 10px;
+    border: 1px solid var(--color-border-light);
+    border-radius: 8px;
+    background: var(--color-bg-elevated);
+    color: var(--color-text);
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .compact-dot {
+    width: 7px;
+    height: 7px;
+    flex: 0 0 auto;
+    border-radius: 50%;
+    background: var(--color-text-tertiary);
+  }
+
+  .compact-dot.active {
+    background: #3f915f;
+  }
+
+  .compact-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .compact-state {
+    flex: 0 0 auto;
+    color: var(--color-text-tertiary);
+  }
+
+  .compact-expand {
+    flex: 0 0 auto;
+    color: var(--color-primary);
+    font-weight: 600;
+  }
+
+  .ai-header {
     flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding-bottom: 10px;
+  }
+
+  .title-row {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .back-btn {
+    min-height: 32px;
+    padding: 0 8px;
+    gap: 4px;
+    font-size: 13px;
+  }
+
+  .ai-header h1 {
+    flex: 1;
+    font-size: 18px;
+  }
+
+  .ai-header p,
+  .map-toolbar p {
+    margin-top: 2px;
+    font-size: 12px;
+  }
+
+  .header-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .enable-switch {
+    box-sizing: border-box;
+    min-height: 36px;
+    padding: 0 10px;
+    border: 1px solid var(--color-border);
+    border-radius: 8px;
+    background: var(--color-bg-elevated);
+    font-size: 12px;
+  }
+
+  .header-actions .follow-btn {
+    min-height: 36px;
+    padding: 0 8px;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+
+  .header-actions .primary-btn {
+    grid-column: 1 / -1;
+    min-height: 38px;
+    padding: 0 10px;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+
+  .status-strip {
+    max-height: 150px;
+    margin-top: 8px;
+    padding: 8px 10px;
+    font-size: 12px;
+  }
+
+  .status-main {
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .status-main strong {
+    font-size: 12px;
+  }
+
+  .status-main p {
+    line-height: 1.45;
+  }
+
+  .tabs {
+    gap: 2px;
+    margin-top: 6px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .tabs::-webkit-scrollbar {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+
+  .tabs button {
+    flex: 1 1 auto;
+    padding: 9px 6px;
+    font-size: 13px;
+    text-align: center;
+    white-space: nowrap;
+  }
+
+  .ai-content {
+    padding: 10px 0 48px;
+  }
+
+  .overview-grid,
+  .relation-grid,
+  .settings-cards,
+  .graph-fallback {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .overview-grid {
+    gap: 12px;
+  }
+
+  .overview-main > h2 {
+    display: none;
+  }
+
+  .overview-side {
+    order: -1;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .metric {
+    gap: 2px;
+    padding: 8px 4px;
+    align-items: center;
+    text-align: center;
+  }
+
+  .metric span {
+    font-size: 11px;
+  }
+
+  .metric strong {
+    font-size: 18px;
+  }
+
+  .overview-section {
+    margin-top: 12px;
+  }
+
+  .settings-card,
+  .ledger-card,
+  .list-item,
+  .relation-item,
+  .location-item {
+    padding: 12px;
+  }
+
+  .item-title,
+  .relation-head {
+    flex-wrap: wrap;
+    gap: 4px 8px;
+  }
+
+  .item-title h3,
+  .item-title h4,
+  .relation-head strong {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .note-item p,
+  .list-item p,
+  .relation-item p,
+  .location-item p,
+  .summary {
+    font-size: 14px;
+    line-height: 1.65;
+    overflow-wrap: anywhere;
+  }
+
+  .panel-toolbar {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
   }
 
   .search-field {
@@ -2354,55 +3032,230 @@ marker#graph-arrow path {
     max-width: none;
   }
 
-  .title-row {
-    align-items: flex-start;
-    flex-direction: column;
+  .search-field input {
+    font-size: 16px;
+  }
+
+  .map-toolbar {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
     gap: 8px;
   }
 
-  .overview-grid,
-  .relation-grid,
-  .settings-cards,
-  .graph-fallback {
-    grid-template-columns: 1fr;
+  .map-toolbar .secondary-btn {
+    flex: 0 0 auto;
+    min-height: 34px;
+    padding: 0 10px;
+    font-size: 13px;
   }
 
-  .settings-grid {
-    grid-template-columns: 1fr;
+  .map-frame {
+    display: block;
+    height: auto;
+    min-height: 0;
+    max-height: none;
+    overflow: hidden;
+  }
+
+  .map-frame img {
+    height: auto;
+    max-height: 60vh;
+  }
+
+  .graph-fallback {
+    width: 100%;
+  }
+
+  .graph-canvas {
+    display: block;
+    height: 360px;
+    min-height: 360px;
+    max-height: 360px;
+    overflow: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .graph-canvas svg {
+    display: block;
+    width: 640px;
+    max-width: none;
+    height: auto;
+    min-height: 0;
+  }
+
+  .graph-detail {
+    justify-content: flex-start;
+    gap: 10px;
+    min-width: 0;
+    max-width: 100%;
+    padding: 12px;
+    border-left: 0;
+    border-top: 1px solid var(--color-border-light);
+  }
+
+  .graph-connection-list {
+    max-height: 220px;
+    overflow-y: auto;
+  }
+
+  .graph-connection-list button small {
+    flex: 0 1 auto;
+    text-align: right;
+    overflow-wrap: anywhere;
+  }
+
+  .graph-detail p {
+    overflow-wrap: anywhere;
+  }
+
+  .graph-detail small {
+    display: block;
+    overflow-wrap: anywhere;
+  }
+
+  .location-tree {
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+  }
+
+  .tree-location {
+    margin-left: min(var(--depth-offset, 0px), 36px);
   }
 
   .ledger-hero {
     flex-direction: column;
+    gap: 12px;
   }
 
   .ledger-progress {
     box-sizing: border-box;
     width: 100%;
+    min-width: 0;
   }
 
   .ledger-cards {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .ledger-card {
+    gap: 2px;
+    padding: 10px 12px;
+  }
+
+  .ledger-card strong {
+    font-size: 20px;
+  }
+
+  .ledger-card small {
+    font-size: 11px;
+    line-height: 1.35;
   }
 
   .ledger-row {
     grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'main badge'
+      'index index';
+    align-items: start;
+    gap: 6px 8px;
+    padding: 10px;
   }
 
-  .ledger-row .ledger-index {
-    grid-column: 1 / -1;
+  .ledger-index {
+    grid-area: index;
   }
 
-  .graph-detail {
-    border-left: 0;
-    border-top: 1px solid var(--color-border-light);
+  .ledger-row-main {
+    grid-area: main;
   }
 
-  .tabs {
-    overflow-x: auto;
+  .ledger-row-main strong {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
+  .ledger-badge {
+    grid-area: badge;
+    white-space: nowrap;
+  }
+
+  .settings-card-head {
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    margin-bottom: 10px;
+  }
+
+  .ledger-section-toggle {
+    width: 100%;
+    align-items: flex-start;
+  }
+
+  .ledger-section-toggle.is-collapsed {
+    margin-bottom: 0;
+  }
+
+  .ledger-head-right {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 4px 8px;
+  }
+
+  .settings-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings-grid input,
+  .settings-grid select {
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    font-size: 16px;
+  }
+
+  .source-options {
+    display: flex;
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  .source-option {
+    flex: 1;
+    padding: 0 8px;
+    white-space: nowrap;
+  }
+
+  .settings-actions {
+    flex-wrap: wrap;
+    justify-content: stretch;
+    gap: 8px;
+  }
+
+  .settings-actions button {
+    flex: 1 1 120px;
+    min-height: 40px;
+  }
+
+  .admin-model-head {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .admin-model-head .primary-btn {
+    width: 100%;
+  }
+}
+
+@media (max-width: 380px) {
   .tabs button {
-    flex: 0 0 auto;
+    padding: 9px 4px;
+    font-size: 12px;
+  }
+
+  .header-actions .primary-btn,
+  .header-actions .follow-btn {
+    font-size: 12px;
   }
 }
 </style>
